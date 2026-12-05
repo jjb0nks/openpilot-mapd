@@ -26,6 +26,8 @@ type State struct {
 	LastSpeedLimitDistance float64
 	LastSpeedLimitValue    float64
 	LastSpeedLimitWayName  string
+	Odometry               *OdoFilter // wheel odometry + GPS position filter
+	Path                   *RoadPath  // road ahead from the last loop, for the filter
 }
 
 type Position struct {
@@ -97,6 +99,43 @@ func readPosition(persistent bool) (Position, error) {
 	}
 	err = json.Unmarshal(coordinates, &pos)
 	return pos, errors.Wrap(err, "could not unmarshal coordinates")
+}
+
+// readPositionInput reads LastGPSPosition with the odometry fields sunnypilot adds.
+func readPositionInput() (PositionInput, error) {
+	data, err := GetParam(LAST_GPS_POSITION)
+	if err != nil {
+		return PositionInput{}, errors.Wrap(err, "could not read current position param")
+	}
+	in, err := ParsePositionInput(data)
+	if err != nil {
+		return PositionInput{}, errors.Wrap(err, "could not parse current position")
+	}
+	return in, nil
+}
+
+// otherRoadAt reports whether (lat, lon) is on a mapped road running along bearing.
+func otherRoadAt(offline Offline, lat, lon, bearing float64) bool {
+	pos := Position{Latitude: lat, Longitude: lon, Bearing: bearing}
+	ways, err := getPossibleWays(offline, pos)
+	if err != nil {
+		return false
+	}
+	for _, way := range ways {
+		d, err := DistanceToWay(pos, way)
+		if err != nil || d.Distance > ODO_LANE_HALF+4 {
+			continue
+		}
+		wayBearing := Bearing(d.LineStart.Latitude(), d.LineStart.Longitude(), d.LineEnd.Latitude(), d.LineEnd.Longitude()) * TO_DEGREES
+		diff := angleDiff(wayBearing, bearing)
+		if !way.OneWay() {
+			diff = math.Min(diff, 180-diff)
+		}
+		if diff < 45 {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldUpdateRoadInfo(state *State) bool {
@@ -220,6 +259,8 @@ func loop(state *State) {
 			state.Position = Position{}
 			state.LastPosition = Position{}
 			state.StableWayCounter = 0
+			state.Odometry = nil
+			state.Path = nil
 		}
 	}()
 
@@ -255,14 +296,12 @@ func loop(state *State) {
 
 	state.LastPosition = state.Position
 
-	pos, err := readPosition(false)
+	in, err := readPositionInput()
 	if err != nil {
 		logwe(errors.Wrap(err, "could not read current position"))
 		return
 	}
-
-	state.Position = pos
-	state.LastGPSUpdate = time.Now()
+	pos := Position{Latitude: in.Latitude, Longitude: in.Longitude, Bearing: in.Bearing}
 
 	offline := readOffline(state.Data)
 
@@ -272,7 +311,27 @@ func loop(state *State) {
 		state.Data, err = FindWaysAroundLocation(pos.Latitude, pos.Longitude)
 		logde(errors.Wrap(err, "could not find ways around current location"))
 		state.CurrentWay.ConfidenceCounter = 0
+		state.Path = nil
+		offline = readOffline(state.Data)
 	}
+
+	// ------------- Wheel odometry + GPS position ---------
+	if state.Odometry == nil {
+		state.Odometry = NewOdoFilter()
+	}
+	state.Odometry.Step(in, state.Path, func(lat, lon, bearing float64) bool {
+		return otherRoadAt(offline, lat, lon, bearing)
+	})
+	if state.Odometry.Valid {
+		pos.Latitude, pos.Longitude = state.Odometry.Lat, state.Odometry.Lon
+	}
+	odoOut, err := json.Marshal(state.Odometry.Output(in))
+	logde(errors.Wrap(err, "could not marshal position"))
+	err = PutParam(MAPD_POSITION, odoOut)
+	logwe(errors.Wrap(err, "could not write position"))
+
+	state.Position = pos
+	state.LastGPSUpdate = time.Now()
 
 	oldWay := state.CurrentWay.Way
 
@@ -300,9 +359,20 @@ func loop(state *State) {
 	state.NextWays, err = NextWays(pos, state.CurrentWay, offline, state.CurrentWay.OnWay.IsForward)
 	logde(errors.Wrap(err, "could not get next way"))
 
+	state.Path = nil
+	if state.CurrentWay.Way.HasNodes() {
+		lats, lons, _, err := GetStatePathPoints(state)
+		if err == nil {
+			state.Path = NewRoadPath(lats, lons)
+		}
+	}
+
 	curvatures, err := GetStateCurvatures(state)
 	logde(errors.Wrap(err, "could not get curvatures from current state"))
 	target_velocities := GetTargetVelocities(curvatures)
+	if smoothing, err := GetParam(MAP_SMOOTHING_PERSIST); err == nil && len(smoothing) > 0 && smoothing[0] == '1' {
+		target_velocities = SmoothTargetVelocities(target_velocities, TARGET_LAT_ACCEL)
+	}
 
 	// -----------------  Write data ---------------------
 

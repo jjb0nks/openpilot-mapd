@@ -73,10 +73,13 @@ type Curvature struct {
 	Curvature float64 `json:"curvature"`
 }
 
-func GetStateCurvatures(state *State) ([]Curvature, error) {
+// GetStatePathPoints returns the road ahead as one polyline in travel order: the
+// current way followed by the next ways, without repeating the shared nodes. It also
+// returns the indexes of the points where a merge or split joins two ways.
+func GetStatePathPoints(state *State) ([]float64, []float64, []int, error) {
 	nodes, err := state.CurrentWay.Way.Nodes()
 	if err != nil {
-		return []Curvature{}, errors.Wrap(err, "could not read way nodes")
+		return nil, nil, nil, errors.Wrap(err, "could not read way nodes")
 	}
 	num_points := nodes.Len()
 	all_nodes := []capnp.StructList[Coordinates]{nodes}
@@ -131,6 +134,15 @@ func GetStateCurvatures(state *State) ([]Curvature, error) {
 		}
 	}
 
+	return x_points, y_points, merge_or_split_nodes, nil
+}
+
+func GetStateCurvatures(state *State) ([]Curvature, error) {
+	x_points, y_points, merge_or_split_nodes, err := GetStatePathPoints(state)
+	if err != nil {
+		return []Curvature{}, err
+	}
+
 	curvatures, arc_lengths, err := GetCurvatures(x_points, y_points)
 	if err != nil {
 		return []Curvature{}, errors.Wrap(err, "could not get curvatures from points")
@@ -175,6 +187,7 @@ type Velocity struct {
 	Latitude  float64 `json:"latitude"`
 	Longitude float64 `json:"longitude"`
 	Velocity  float64 `json:"velocity"`
+	Smoothed  bool    `json:"smoothed,omitempty"` // set when SmoothTargetVelocities recomputed it
 }
 
 func GetTargetVelocities(curvatures []Curvature) []Velocity {

@@ -39,6 +39,8 @@ var (
 	MAPD_LOG_LEVEL_PERSIST    = ParamPath("MapdLogLevel", false)
 	MAPD_PRETTY_LOG           = ParamPath("MapdPrettyLog", true)
 	MAPD_PRETTY_LOG_PERSIST   = ParamPath("MapdPrettyLog", false)
+	MAPD_POSITION             = ParamPath("MapdPosition", true)                    // filtered position and GPS/position status
+	MAP_SMOOTHING_PERSIST     = ParamPath("SmartCruiseControlMapSmoothing", false) // sunnypilot's smoothing toggle
 )
 
 // exists returns whether the given file or directory exists
@@ -88,6 +90,7 @@ func ResetParams() {
 	_ = PutParam(DOWNLOAD_PROGRESS, empty_data)
 	_ = PutParam(MAP_CURVATURES, empty_array)
 	_ = PutParam(MAP_TARGET_VELOCITIES, empty_array)
+	_ = PutParam(MAPD_POSITION, empty_object)
 }
 
 func IsString(data []byte) bool {
