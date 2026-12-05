@@ -73,6 +73,7 @@ type simOpts struct {
 	seconds    int                                //
 	wheelScale float64                            // wheel distance / true distance
 	gps        func(t int, s float64) *[3]float64 // lat, lon, accuracy; nil = no fix
+	bearing    func(t int, s float64) float64     // car heading; default: the road's
 }
 
 type simStep struct {
@@ -92,7 +93,11 @@ func simulate(r testRoad, o simOpts) []simStep {
 		s := o.speed * float64(t)
 		lat, lon := r.path.PointAt(s)
 		odo := s * o.wheelScale
-		in := PositionInput{Latitude: lat, Longitude: lon, Bearing: r.path.HeadingAt(s), Odometer: &odo,
+		brg := r.path.HeadingAt(s)
+		if o.bearing != nil {
+			brg = o.bearing(t, s)
+		}
+		in := PositionInput{Latitude: lat, Longitude: lon, Bearing: brg, Odometer: &odo,
 			VEgo: o.speed * o.wheelScale, MonoTime: int64(t) * 1e9}
 		if g := o.gps(t, s); g != nil {
 			in.Gps = &GpsFix{Latitude: g[0], Longitude: g[1], Accuracy: g[2], Speed: o.speed, SpeedAccuracy: 0.3, MonoTime: in.MonoTime}
@@ -208,39 +213,197 @@ func TestOdoLearnsWheelScale(t *testing.T) {
 	}
 }
 
-// The car turns off onto a side road the path does not include.
-func TestOdoLeavesRoad(t *testing.T) {
-	r := newTestRoad()
-	const turnAt = 200.0 // m along the road
-	offRoad := func(s float64) (float64, float64) {
-		return r.offsetPoint(turnAt, s-turnAt, 0) // straight off to the right
+// ---------- turning off vs drifting next to a side road ----------
+
+// branch builds a road leaving the test road at distance `at` (which must be a road point),
+// angled `angle` degrees to the right, for `diverge` metres, then running parallel for
+// `parallel` metres. Its first node is the junction, shared with the test road.
+func branch(r testRoad, at, angle, diverge, parallel float64) *RoadPath {
+	x, y := r.path.xyAt(at)
+	h := r.path.HeadingAt(at)
+	lats, lons := []float64{}, []float64{}
+	add := func() {
+		la, lo := r.path.ToLatLon(x, y)
+		lats, lons = append(lats, la), append(lons, lo)
 	}
-	gps := func(t int, s float64) *[3]float64 {
-		if s > turnAt {
-			lat, lon := offRoad(s)
-			return &[3]float64{lat, lon, 3}
+	add()
+	for d := 5.0; d <= diverge; d += 5 {
+		x += 5 * math.Sin((h+angle)*TO_RADIANS)
+		y += 5 * math.Cos((h+angle)*TO_RADIANS)
+		add()
+	}
+	for d := 5.0; d <= parallel; d += 5 {
+		x += 5 * math.Sin(h*TO_RADIANS)
+		y += 5 * math.Cos(h*TO_RADIANS)
+		add()
+	}
+	return NewRoadPath(lats, lons)
+}
+
+// candidatesFrom acts like mapd's otherRoadsAt over a set of roads: those within 8 m of
+// the point that run along the bearing (either way).
+func candidatesFrom(roads ...*RoadPath) OtherRoadFunc {
+	return func(lat, lon, bearing float64) []RoadCandidate {
+		out := []RoadCandidate{}
+		for _, rd := range roads {
+			p := rd.Project(lat, lon, 0, -1, 0, 0)
+			if !p.Found || p.Lateral > ODO_LANE_HALF+4 {
+				continue
+			}
+			d := angleDiff(rd.HeadingAt(p.S), bearing)
+			if math.Min(d, 180-d) >= 45 {
+				continue
+			}
+			c := RoadCandidate{}
+			for i := range rd.X {
+				la, lo := rd.ToLatLon(rd.X[i], rd.Y[i])
+				c.Nodes = append(c.Nodes, [2]float64{la, lo})
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+}
+
+// turnScenario: the car really drives onto road b at distance `at`. Returns the first
+// second the estimate is on the side road, more than 10 m from the main road (-1 if never).
+// (A sharp turn is caught as soon as the car's heading no longer matches the road; a
+// shallow one by the junction check.)
+func turnScenario(t *testing.T, r testRoad, b *RoadPath, at, speed float64, seconds int) int {
+	truth := func(s float64) (float64, float64, float64) {
+		if s <= at {
+			la, lo := r.path.PointAt(s)
+			return la, lo, r.path.HeadingAt(s)
+		}
+		la, lo := b.PointAt(s - at)
+		return la, lo, b.HeadingAt(s - at)
+	}
+	opts := simOpts{speed: speed, seconds: seconds,
+		gps: func(t int, s float64) *[3]float64 {
+			la, lo, h := truth(s)
+			x, y := r.path.ToXY(la, lo)
+			x += 1.5 * noise(t) * math.Cos(h*TO_RADIANS)
+			y -= 1.5 * noise(t) * math.Sin(h*TO_RADIANS)
+			la, lo = r.path.ToLatLon(x, y)
+			return &[3]float64{la, lo, 3}
+		},
+		bearing: func(t int, s float64) float64 { _, _, h := truth(s); return h },
+	}
+	f := NewOdoFilter()
+	for _, st := range simulate(r, opts) {
+		f.Step(st.in, r.path, candidatesFrom(b))
+		la, lo, _ := truth(st.trueS)
+		off := r.path.Project(la, lo, 0, -1, 0, 0).Lateral
+		if off > 10 && distM(f.Lat, f.Lon, la, lo) < 6 {
+			return st.t
+		}
+	}
+	return -1
+}
+
+func TestOdoLeavesRoadAtJunction(t *testing.T) {
+	r := newTestRoad()
+	b := branch(r, 200, 90, 300, 0) // right turn onto a side street at t=20
+	if at := turnScenario(t, r, b, 200, 10, 40); at < 0 || at > 23 {
+		t.Errorf("estimate on the side street at t=%d, want by t=23 after turning at t=20", at)
+	}
+}
+
+func TestOdoLeavesRoadOnShallowRamp(t *testing.T) {
+	r := newTestRoad()
+	b := branch(r, 900, 8, 300, 300) // exit ramp off the long straight, 8 degrees right, at 25 m/s
+	// gore at t=36; 10 m off about 72 m (3 s) later; then three fixes showing the turn
+	if at := turnScenario(t, r, b, 900, 25, 60); at < 0 || at > 42 {
+		t.Errorf("estimate on the ramp at t=%d, want within 6 s of the gore at t=36", at)
+	}
+}
+
+// The car stays on the road; GPS drifts 25 m to the right, right onto a side road that
+// branches off just behind and then runs parallel. Only the car's heading tells them apart.
+func TestOdoIgnoresDriftOntoSideRoad(t *testing.T) {
+	r := newTestRoad()
+	b := branch(r, 900, 15, 100, 900)
+	drift := func(t int, s float64) *[3]float64 {
+		if s > 900 && s < 900+60*15 {
+			off := math.Min(25, (s-900)*0.26) + 1.5*noise(t) // drifts out over about 6 s, then stays
+			la, lo := r.offsetPoint(s, off, 0)
+			return &[3]float64{la, lo, 4}
 		}
 		return cleanGps(r)(t, s)
 	}
-	otherRoad := func(lat, lon, bearing float64) bool {
-		x0, y0 := r.path.xyAt(turnAt)
-		x, y := r.path.ToXY(lat, lon)
-		return math.Hypot(x-x0, y-y0) > 5 // anywhere along the side road
+	f := NewOdoFilter()
+	for _, st := range simulate(r, simOpts{speed: 15, seconds: 125, gps: drift}) {
+		f.Step(st.in, r.path, candidatesFrom(b))
+		if e := distM(f.Lat, f.Lon, st.trueLat, st.trueLon); e > 8 {
+			t.Fatalf("t=%d: %.1f m from the true position", st.t, e)
+		}
+	}
+	if f.Resets != 0 {
+		t.Errorf("filter jumped to the side road %d times while only GPS drifted", f.Resets)
+	}
+}
+
+// Forks and ramps of 8 degrees or more at normal speeds, and 12 degrees or more at
+// 10 m/s, must be recognised within 8 s.
+func TestOdoForkSweep(t *testing.T) {
+	r := newTestRoad()
+	for _, c := range []struct{ angle, speed float64 }{
+		{8, 15}, {8, 20}, {8, 30}, {12, 10}, {12, 20}, {20, 10}, {20, 30}, {35, 15}, {50, 20}, {50, 30},
+	} {
+		b := branch(r, 900, c.angle, 700, 0)
+		at := turnScenario(t, r, b, 900, c.speed, int(900/c.speed)+40)
+		if after := float64(at) - 900/c.speed; at < 0 || after > 8 {
+			t.Errorf("%.0f degree fork at %.0f m/s: recognised %.0f s after the fork (at=%d), want within 8 s", c.angle, c.speed, after, at)
+		}
+	}
+}
+
+func TestLeftViaJunction(t *testing.T) {
+	r := newTestRoad()
+	b := branch(r, 200, 90, 300, 0)
+	cand := candidatesFrom(b)
+	at := func(d float64) (float64, float64) { return b.PointAt(d) }
+	brg := b.HeadingAt(50)
+	own := RoadCandidate{}
+	for i := range r.path.X {
+		la, lo := r.path.ToLatLon(r.path.X[i], r.path.Y[i])
+		own.Nodes = append(own.Nodes, [2]float64{la, lo})
+	}
+	la, lo := at(30)
+	if !leftViaJunction(r.path, cand(la, lo, brg), 230, 30, la, lo, brg) {
+		t.Errorf("30 m down a side street that branched 30 m back should count")
+	}
+	if leftViaJunction(r.path, []RoadCandidate{own}, 230, 30, la, lo, brg) {
+		t.Errorf("the road itself (another leg of it) must not count")
+	}
+	if leftViaJunction(r.path, cand(la, lo, brg), 600, 30, la, lo, brg) {
+		t.Errorf("a junction 400 m back must not count")
+	}
+	la, lo = at(120)
+	if leftViaJunction(r.path, cand(la, lo, brg), 240, 120, la, lo, brg) {
+		t.Errorf("120 m from a junction passed only 40 m ago must not count")
+	}
+}
+
+func TestOdoFarOffRestarts(t *testing.T) {
+	r := newTestRoad()
+	gps := func(t int, s float64) *[3]float64 {
+		if t >= 10 {
+			la, lo := r.offsetPoint(s, 60, 0)
+			return &[3]float64{la, lo, 3}
+		}
+		return cleanGps(r)(t, s)
 	}
 	f := NewOdoFilter()
 	resetAt := -1
-	for _, st := range simulate(r, simOpts{speed: 10, seconds: 40, gps: gps}) {
-		f.Step(st.in, r.path, otherRoad)
+	for _, st := range simulate(r, simOpts{speed: 15, seconds: 30, gps: gps}) {
+		f.Step(st.in, r.path, nil)
 		if resetAt < 0 && f.Resets > 0 {
 			resetAt = st.t
-			if lat, lon := offRoad(st.trueS); distM(f.Lat, f.Lon, lat, lon) > 5 {
-				t.Errorf("after restarting, estimate is not at the GPS fix")
-			}
 		}
 	}
-	// lateral passes 10 m one second after the turn (t=21); two fixes on the side road
-	if resetAt < 0 || resetAt > 24 {
-		t.Errorf("filter restarted at t=%d, want by t=24 after turning off at t=20", resetAt)
+	if resetAt != 20 {
+		t.Errorf("restarted at t=%d, want t=20 (10 s more than 50 m off)", resetAt)
 	}
 }
 
@@ -357,9 +520,60 @@ func TestOdoReplayDrives(t *testing.T) {
 		if offRoad > 0 {
 			t.Errorf("%s: estimate left the road for %d s", fx.Name, offRoad)
 		}
+
+		// Worst case for the turn check: a mapped side road running exactly where the
+		// drifted GPS went, joined to this road where the drift began. The car never left
+		// the road, so the filter must not jump onto it.
+		if fake := driftRoad(path, fx.Inputs, trace); fake != nil {
+			f2 := NewOdoFilter()
+			off2 := 0
+			for i, in := range fx.Inputs {
+				f2.Step(in, path, candidatesFrom(fake))
+				if i > 5 && !f2.OnPath {
+					off2++
+				}
+			}
+			t.Logf("%s with a side road along the drift (%.0f m): restarted %d, off road %d s, fixes that looked like a turn %d",
+				fx.Name, fake.Length(), f2.Resets, off2, f2.TurnFixes)
+			if f2.Resets > 0 || off2 > 0 {
+				t.Errorf("%s: jumped onto a side road that only the drifted GPS was on", fx.Name)
+			}
+		}
 		if out := os.Getenv("ODO_TRACE_DIR"); out != "" {
 			b, _ := json.Marshal(trace)
 			_ = os.WriteFile(filepath.Join(out, fmt.Sprintf("trace_%s.json", fx.Name)), b, 0o644)
 		}
 	}
+}
+
+// driftRoad builds a road through the GPS fixes of the longest stretch where GPS was more
+// than ODO_LANE_HALF off the road, starting with a junction node on the road where it began.
+func driftRoad(path *RoadPath, inputs []PositionInput, trace []traceRow) *RoadPath {
+	bestA, bestB, a := -1, -1, -1
+	for i := 0; i <= len(trace); i++ {
+		off := i < len(trace) && inputs[i].Gps != nil && trace[i].Lateral > ODO_LANE_HALF && trace[i].Lateral < 1e6
+		if off && a < 0 {
+			a = i
+		} else if !off && a >= 0 {
+			if i-a > bestB-bestA {
+				bestA, bestB = a, i
+			}
+			a = -1
+		}
+	}
+	if bestA < 0 || bestB-bestA < 5 {
+		return nil
+	}
+	start := path.Project(trace[bestA].Lat, trace[bestA].Lon, 0, -1, 0, 0)
+	jx, jy := path.xyAt(start.S)
+	j := path.VertexNear(jx, jy, 50)
+	if j < 0 {
+		return nil
+	}
+	jl, jo := path.ToLatLon(path.X[j], path.Y[j])
+	lats, lons := []float64{jl}, []float64{jo}
+	for i := bestA; i < bestB; i++ {
+		lats, lons = append(lats, inputs[i].Gps.Latitude), append(lons, inputs[i].Gps.Longitude)
+	}
+	return NewRoadPath(lats, lons)
 }

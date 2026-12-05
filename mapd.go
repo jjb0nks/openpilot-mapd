@@ -114,13 +114,14 @@ func readPositionInput() (PositionInput, error) {
 	return in, nil
 }
 
-// otherRoadAt reports whether (lat, lon) is on a mapped road running along bearing.
-func otherRoadAt(offline Offline, lat, lon, bearing float64) bool {
+// otherRoadsAt returns the mapped roads (lat, lon) is on that run along bearing, with their nodes.
+func otherRoadsAt(offline Offline, lat, lon, bearing float64) []RoadCandidate {
 	pos := Position{Latitude: lat, Longitude: lon, Bearing: bearing}
 	ways, err := getPossibleWays(offline, pos)
 	if err != nil {
-		return false
+		return nil
 	}
+	out := []RoadCandidate{}
 	for _, way := range ways {
 		d, err := DistanceToWay(pos, way)
 		if err != nil || d.Distance > ODO_LANE_HALF+4 {
@@ -131,11 +132,20 @@ func otherRoadAt(offline Offline, lat, lon, bearing float64) bool {
 		if !way.OneWay() {
 			diff = math.Min(diff, 180-diff)
 		}
-		if diff < 45 {
-			return true
+		if diff >= 45 {
+			continue
 		}
+		nodes, err := way.Nodes()
+		if err != nil {
+			continue
+		}
+		c := RoadCandidate{Nodes: make([][2]float64, nodes.Len())}
+		for i := 0; i < nodes.Len(); i++ {
+			c.Nodes[i] = [2]float64{nodes.At(i).Latitude(), nodes.At(i).Longitude()}
+		}
+		out = append(out, c)
 	}
-	return false
+	return out
 }
 
 func shouldUpdateRoadInfo(state *State) bool {
@@ -319,8 +329,8 @@ func loop(state *State) {
 	if state.Odometry == nil {
 		state.Odometry = NewOdoFilter()
 	}
-	state.Odometry.Step(in, state.Path, func(lat, lon, bearing float64) bool {
-		return otherRoadAt(offline, lat, lon, bearing)
+	state.Odometry.Step(in, state.Path, func(lat, lon, bearing float64) []RoadCandidate {
+		return otherRoadsAt(offline, lat, lon, bearing)
 	})
 	if state.Odometry.Valid {
 		pos.Latitude, pos.Longitude = state.Odometry.Lat, state.Odometry.Lon

@@ -17,9 +17,23 @@ package main
 //              so a fix that is off the road counts for less the further off it is.
 //              Fixes more than 3 sigma from the estimate are rejected. If GPS keeps
 //              disagreeing for 8 s while sitting on the road, the estimate jumps to it.
-// Leaving:     if GPS sits on a different road (2 fixes in a row), or more than 50 m
-//              from this one for 10 s, the car has gone somewhere the path does not go,
-//              and the filter restarts from GPS.
+// Leaving:     a sharp turn (car heading more than 60 degrees off the road) drops the road at
+//              once and follows GPS. A shallow one (a fork, a ramp) is recognised from GPS
+//              fixes that are all of
+//                - more than 10 m off this road, on another mapped road running the car's way,
+//                - that branches off this road at a junction the car passed recently
+//                  (150 m, or more for a larger GPS offset); a road sharing nodes all along
+//                  this one is this road (e.g. the other leg of a hairpin) and doesn't count,
+//                - moving away from this road over the last 3 fixes, at least 5 cm per metre,
+//                - matched by the car's own heading (the localizer's, which is gyro-based):
+//                  over those fixes it points toward that side by more than 2 degrees plus
+//                  what a 10 m position error on a curve could explain, and by at least
+//                  half the angle the GPS movement implies.
+//              GPS drift moves the fix (and the GPS's own course) but not the car's heading,
+//              so drift fails the last test even if a public road lies under the drifted fix.
+//              Each such fix still raises the position uncertainty to at least the GPS
+//              offset (SCC-M brakes earlier; warns past 25 m); three in a row restart the
+//              filter from GPS. GPS more than 50 m off for 10 s also restarts it.
 // Status:      GPS 'ok' / 'degraded' (no fix, rejected, or >10 m off the road, for 2 s).
 //              Position 'ok' (sigma < 10 m) / 'uncertain' (< 25 m) / 'untrusted'.
 //
@@ -46,7 +60,16 @@ const (
 	ODO_BAD_SIGMA      = 25.0  // m, position 'untrusted' at or above this
 	ODO_FAR_LAT        = 50.0  // m, GPS this far from the road is not used at all
 	ODO_FAR_TIME       = 10.0  // s, GPS this far off for this long restarts the filter
-	ODO_OTHER_ROAD     = 2     // fixes in a row on another road that restart the filter
+	ODO_OTHER_ROAD     = 3     // fixes in a row showing a turn onto another road that restart the filter
+	ODO_JUNCTION_TOL   = 1.0   // m, a node of another road this close to a path point is a shared node (OSM junctions share the exact node)
+	ODO_SAME_ROAD_SPAN = 30.0  // m, a road sharing 3+ nodes spread over this much of the path is this road
+	ODO_JUNCTION_BACK  = 150.0 // m, junctions up to this far behind the estimate count (or 12x the GPS offset + 30 m)
+	ODO_DIVERGE_RATE   = 0.05  // m of growth in the GPS offset per m driven, for a turn
+	ODO_DIVERGE_MIN    = 1.0   // m, least growth in the GPS offset over the turn window, for a turn
+	ODO_TURN_FIXES     = 3     // fixes the car's heading is averaged over
+	ODO_TURN_SHARE     = 0.5   // share of the GPS-implied turn angle the car's heading must show
+	ODO_TURN_MARGIN    = 2.0   // degrees of heading noise allowed on a straight road
+	ODO_MAP_ERROR      = 10.0  // m, along-road error of the estimate plus map drawing error, for the heading allowance on curves
 	ODO_HEADING_LIMIT  = 60.0  // degrees, only road segments this close to the car's heading are matched
 	ODO_ON_PATH_LAT    = 15.0  // m, estimate further than this from the new path is off it
 	ODO_MAX_FIX_AGE    = 1.5   // s, fixes older than this relative to the odometer are ignored
@@ -108,8 +131,21 @@ type PositionOutput struct {
 	WheelScale     float64 `json:"wheelScale"`
 }
 
-// OtherRoadFunc reports whether (lat, lon) lies on a road running along bearing.
-type OtherRoadFunc func(lat, lon, bearing float64) bool
+// RoadCandidate is a mapped road near a GPS fix, running along the car's heading.
+type RoadCandidate struct {
+	Nodes [][2]float64 // latitude, longitude of every node of the road
+}
+
+// motionSample is one fix's view of the car's heading against the road's.
+type motionSample struct {
+	dev    float64 // car heading minus road heading at the estimate (degrees, + right)
+	allow  float64 // how much of that the road's curvature alone could explain (degrees)
+	offset float64 // GPS fix's distance from the road (m, + right)
+	odo    float64 // odometer at the fix (m)
+}
+
+// OtherRoadFunc returns the mapped roads that (lat, lon) lies on and that run along bearing.
+type OtherRoadFunc func(lat, lon, bearing float64) []RoadCandidate
 
 type OdoFilter struct {
 	Valid   bool
@@ -136,7 +172,12 @@ type OdoFilter struct {
 	otherRoadFixes int
 	GpsStatus      string
 
+	// previous GPS fix, for telling a turn from drift
+	prevSide float64        // side of the road the fix was on (+1 right, -1 left), 0 if on it
+	motion   []motionSample // the car's heading and the road's, at recent fixes
+
 	Accepted, Rejected, Reanchors, Resets int
+	TurnFixes                             int // GPS fixes that looked like a turn onto another road
 }
 
 func NewOdoFilter() *OdoFilter {
@@ -182,6 +223,32 @@ func (f *OdoFilter) resetToGps(in PositionInput, gps *GpsFix, path *RoadPath, t 
 	f.Mono = t
 	f.lastGpsMono = t
 	f.hasDisagree, f.hasFar, f.otherRoadFixes = false, false, 0
+	f.prevSide = 0
+	f.motion = f.motion[:0]
+}
+
+// carTurned reports whether the car's own heading, over the last ODO_TURN_FIXES fixes, has
+// turned toward `side` by at least half the angle the GPS fixes' movement away from the road
+// implies, beyond what a position error along a curving road could explain. GPS drift moves
+// the fix while the car keeps pointing along the road, so it fails this.
+func (f *OdoFilter) carTurned(side float64) bool {
+	if len(f.motion) < ODO_TURN_FIXES {
+		return false
+	}
+	first, last := f.motion[0], f.motion[len(f.motion)-1]
+	driven := last.odo - first.odo
+	growth := side * (last.offset - first.offset)
+	if driven < 1 || growth < math.Max(ODO_DIVERGE_MIN, ODO_DIVERGE_RATE*driven) {
+		return false // not moving away from the road
+	}
+	implied := math.Asin(math.Min(1, growth/driven)) * TO_DEGREES
+	dev, allow := 0.0, 0.0
+	for _, m := range f.motion {
+		dev += side * m.dev
+		allow = math.Max(allow, m.allow)
+	}
+	dev /= float64(len(f.motion))
+	return dev >= ODO_TURN_MARGIN+allow && dev >= ODO_TURN_SHARE*implied
 }
 
 func (f *OdoFilter) updateStatus(t float64, bad bool) {
@@ -288,9 +355,33 @@ func (f *OdoFilter) Step(in PositionInput, path *RoadPath, otherRoad OtherRoadFu
 	}
 	f.Lateral = lateral
 
-	// Has the car left this road? GPS on another road, or far away for a long time.
-	if lateral > ODO_GPS_BAD_LAT && otherRoad != nil && otherRoad(gps.Latitude, gps.Longitude, in.Bearing) {
+	// Has the car turned off this road? See the header for the tests.
+	side := 0.0
+	if gp.Found && lateral > ODO_LANE_HALF {
+		side = gp.Side
+	}
+	// the car's heading against the road's; on a curve, an along-road error of ODO_MAP_ERROR
+	// alone shifts the road's heading by curvature x error, so that much is allowed for
+	curv := math.Abs(signedAngle(path.HeadingAt(s-10), path.HeadingAt(s+10))) / 20 // degrees per metre
+	signed := 0.0
+	if gp.Found {
+		signed = gp.Side * lateral
+	}
+	f.motion = append(f.motion, motionSample{dev: signedAngle(path.HeadingAt(s), in.Bearing),
+		allow: curv * (f.Sigma() + ODO_MAP_ERROR), offset: signed, odo: *in.Odometer})
+	if len(f.motion) > ODO_TURN_FIXES {
+		f.motion = f.motion[1:]
+	}
+	turning := false
+	if lateral > ODO_GPS_BAD_LAT && side != 0 && side == f.prevSide && otherRoad != nil && f.carTurned(side) {
+		turning = leftViaJunction(path, otherRoad(gps.Latitude, gps.Longitude, in.Bearing), s, lateral,
+			gps.Latitude, gps.Longitude, in.Bearing)
+	}
+	f.prevSide = side
+	if turning {
+		f.TurnFixes++
 		f.otherRoadFixes++
+		f.P0 = math.Max(f.P0, lateral*lateral) // may have left the road: not sure where we are
 	} else {
 		f.otherRoadFixes = 0
 	}
@@ -307,8 +398,10 @@ func (f *OdoFilter) Step(in PositionInput, path *RoadPath, otherRoad OtherRoadFu
 		f.updateStatus(t, false)
 		return
 	}
-	if lateral > ODO_FAR_LAT {
+	if lateral > ODO_FAR_LAT || turning {
+		// far off, or apparently on another road: this fix says nothing about where we are along this one
 		f.Rejected++
+		f.Lat, f.Lon = path.PointAt(s)
 		f.updateStatus(t, true)
 		return
 	}
@@ -344,6 +437,43 @@ func (f *OdoFilter) Step(in PositionInput, path *RoadPath, otherRoad OtherRoadFu
 	}
 	f.Lat, f.Lon = path.PointAt(s)
 	f.updateStatus(t, lateral > ODO_GPS_BAD_LAT || !ok)
+}
+
+// leftViaJunction reports whether one of the candidate roads branches off the path at a
+// junction the car has just passed, in a way that fits having turned there.
+func leftViaJunction(path *RoadPath, candidates []RoadCandidate, s, lateral, gpsLat, gpsLon, bearing float64) bool {
+	gx, gy := path.ToXY(gpsLat, gpsLon)
+	lo := s - math.Max(ODO_JUNCTION_BACK, 12*lateral+30) // further back would mean a fork shallower than about 5 degrees
+	hi := s - lateral + 20                               // the car can't be further off than it has driven since
+	for _, c := range candidates {
+		shared, junction := 0, -1
+		sMin, sMax := math.Inf(1), math.Inf(-1)
+		for _, n := range c.Nodes {
+			x, y := path.ToXY(n[0], n[1])
+			if i := path.VertexNear(x, y, ODO_JUNCTION_TOL); i >= 0 {
+				shared++
+				sMin, sMax = math.Min(sMin, path.S[i]), math.Max(sMax, path.S[i])
+				if path.S[i] >= lo && path.S[i] <= hi {
+					junction = i
+				}
+			}
+		}
+		if shared >= 3 && sMax-sMin > ODO_SAME_ROAD_SPAN {
+			continue // this road itself, e.g. the other leg of a hairpin
+		}
+		if junction < 0 {
+			continue // doesn't connect to this road within reach
+		}
+		jx, jy := path.X[junction], path.Y[junction]
+		if math.Hypot(gx-jx, gy-jy) > s-path.S[junction]+15 {
+			continue // further from the junction than the car has driven since passing it
+		}
+		if angleDiff(math.Atan2(gx-jx, gy-jy)*TO_DEGREES, bearing) > 60 {
+			continue // the car isn't heading away from the junction
+		}
+		return true
+	}
+	return false
 }
 
 // Output returns what is written to MapdPosition.

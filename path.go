@@ -95,6 +95,7 @@ func (p *RoadPath) HeadingAt(s float64) float64 {
 type Projection struct {
 	S       float64 // distance along the path (m)
 	Lateral float64 // distance from the path (m, unsigned)
+	Side    float64 // +1 right of the path (in its direction of travel), -1 left
 	Found   bool
 }
 
@@ -129,10 +130,36 @@ func (p *RoadPath) Project(lat, lon, bearing, maxHeadingDiff, sMin, sMax float64
 		px, py := p.X[i]+t*dx, p.Y[i]+t*dy
 		d := math.Hypot(x-px, y-py)
 		if d < best.Lateral {
-			best = Projection{S: p.S[i] + t*math.Sqrt(segLen2), Lateral: d, Found: true}
+			side := 1.0
+			if dx*(y-py)-dy*(x-px) > 0 {
+				side = -1.0
+			}
+			best = Projection{S: p.S[i] + t*math.Sqrt(segLen2), Lateral: d, Side: side, Found: true}
 		}
 	}
 	return best
+}
+
+// VertexNear returns the index of the path point closest to (x, y) within tol metres, or -1.
+func (p *RoadPath) VertexNear(x, y, tol float64) int {
+	best, bestD := -1, tol
+	for i := range p.X {
+		if d := math.Hypot(x-p.X[i], y-p.Y[i]); d <= bestD {
+			best, bestD = i, d
+		}
+	}
+	return best
+}
+
+// signedAngle returns b - a in degrees, wrapped to (-180, 180]. Positive is clockwise (to the right).
+func signedAngle(a, b float64) float64 {
+	d := math.Mod(b-a, 360)
+	if d > 180 {
+		d -= 360
+	} else if d <= -180 {
+		d += 360
+	}
+	return d
 }
 
 // angleDiff returns the absolute difference between two bearings in degrees (0-180).
